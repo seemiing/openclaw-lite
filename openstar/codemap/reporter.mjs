@@ -1,0 +1,1 @@
+export default result => ({output:{modules:result.modules.map(m=>({source:m.source,dependencies:m.dependencies.map(d=>({module:d.module,resolved:d.resolved,dynamic:d.dynamic,dependencyTypes:d.dependencyTypes,couldNotResolve:d.couldNotResolve}))}))},exitCode:0});

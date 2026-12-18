@@ -1,0 +1,208 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  normalizeStringEntries,
+  normalizeUniqueStringEntries,
+} from "@openclaw/normalization-core/string-normalization";
+import { resolveBrewPathDirs } from "./brew.js";
+import { isTruthyEnvValue } from "./env.js";
+import { canAccessSync, realpathExistingAncestorSync } from "./path-existence.js";
+import { isPathInside, safeStatSync } from "./path-guards.js";
+import { tryProcessCwd } from "./safe-cwd.js";
+
+export function resolveDefaultNpmInstallPrefix(): string {
+  const stateDir =
+    process.platform !== "win32" && process.getuid?.() === 0
+      ? "/var/lib/openclaw"
+      : path.join(os.homedir(), ".openclaw");
+  return path.join(stateDir, "tools", "node", "npm");
+}
+
+function isKnownPathDir(existingPathParts: ReadonlySet<string>, dirPath: string): boolean {
+  return existingPathParts.has(dirPath) || safeStatSync(dirPath)?.isDirectory() === true;
+}
+
+function isFilesystemRoot(dirPath: string): boolean {
+  return path.dirname(dirPath) === dirPath;
+}
+
+function normalizeTrustedPackageManagerRoot(params: {
+  value: string | undefined;
+  cwd: string | undefined;
+  homeDir: string;
+}): string | undefined {
+  const trimmed = params.value?.trim();
+  if (!trimmed || !path.isAbsolute(trimmed)) {
+    return undefined;
+  }
+  const normalized = path.normalize(trimmed);
+  if (normalized === "/proc" || normalized.startsWith(`/proc${path.sep}`)) {
+    return undefined;
+  }
+  if (!params.cwd) {
+    return normalized;
+  }
+
+  const cwd = path.resolve(params.cwd);
+  const homeDir = path.resolve(params.homeDir);
+  if (cwd === homeDir || isFilesystemRoot(cwd)) {
+    return normalized;
+  }
+  if (isPathInside(cwd, normalized)) {
+    return undefined;
+  }
+
+  const realCandidate = realpathExistingAncestorSync(normalized);
+  const realCwd = realpathExistingAncestorSync(cwd);
+  const realHome = realpathExistingAncestorSync(homeDir);
+  if (
+    realCwd &&
+    realCwd !== realHome &&
+    !isFilesystemRoot(realCwd) &&
+    realCandidate &&
+    isPathInside(realCwd, realCandidate)
+  ) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function resolveMiseDataDir(params: { homeDir: string; platform: NodeJS.Platform }): string {
+  const miseDataDir = process.env.MISE_DATA_DIR;
+  if (miseDataDir !== undefined) {
+    return miseDataDir;
+  }
+
+  const xdgDataHome = process.env.XDG_DATA_HOME;
+  if (xdgDataHome !== undefined) {
+    return path.join(xdgDataHome, "mise");
+  }
+  if (params.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(params.homeDir, "AppData", "Local");
+    return path.join(localAppData, "mise");
+  }
+  return path.join(params.homeDir, ".local", "share", "mise");
+}
+
+function candidateBinDirs(existingPathParts: ReadonlySet<string>): {
+  prepend: string[];
+  append: string[];
+} {
+  const execPath = process.execPath;
+  const cwd = tryProcessCwd();
+  const homeDir = os.homedir();
+  const platform = process.platform;
+
+  const prepend: string[] = [];
+  const append: string[] = [];
+
+  const execDir = path.dirname(execPath);
+  if (canAccessSync(execPath, fs.constants.X_OK)) {
+    prepend.push(execDir);
+  }
+
+  if (canAccessSync(path.join(execDir, "openclaw"), fs.constants.X_OK)) {
+    prepend.push(execDir);
+  }
+
+  if (isTruthyEnvValue(process.env.OPENCLAW_ALLOW_PROJECT_LOCAL_BIN) && cwd) {
+    const localBinDir = path.join(cwd, "node_modules", ".bin");
+    if (canAccessSync(path.join(localBinDir, "openclaw"), fs.constants.X_OK)) {
+      append.push(localBinDir);
+    }
+  }
+
+  prepend.push("/usr/bin", "/bin");
+
+  append.push(
+    ...resolveBrewPathDirs({ homeDir }).filter(
+      (candidate) =>
+        platform !== "darwin" ||
+        !candidate.split(path.sep).includes(".linuxbrew") ||
+        existingPathParts.has(candidate),
+    ),
+  );
+  const pnpmHome = normalizeTrustedPackageManagerRoot({
+    value: process.env.PNPM_HOME,
+    cwd,
+    homeDir,
+  });
+  if (pnpmHome) {
+    append.push(pnpmHome, path.join(pnpmHome, "bin"));
+  }
+  const npmPrefix = normalizeTrustedPackageManagerRoot({
+    value: process.env.NPM_CONFIG_PREFIX,
+    cwd,
+    homeDir,
+  });
+  if (npmPrefix) {
+    append.push(path.join(npmPrefix, "bin"));
+  }
+  const miseShims = normalizeTrustedPackageManagerRoot({
+    value: path.join(resolveMiseDataDir({ homeDir, platform }), "shims"),
+    cwd,
+    homeDir,
+  });
+  if (miseShims) {
+    append.push(miseShims);
+  }
+  if (platform === "darwin") {
+    append.push(
+      path.join(homeDir, "Library", "pnpm", "bin"),
+      path.join(homeDir, "Library", "pnpm"),
+    );
+  }
+  const xdgBinHome = normalizeTrustedPackageManagerRoot({
+    value: process.env.XDG_BIN_HOME,
+    cwd,
+    homeDir,
+  });
+  if (xdgBinHome) {
+    append.push(xdgBinHome);
+  }
+  append.push(path.join(homeDir, ".local", "bin"));
+  append.push(path.join(homeDir, ".npm-global", "bin"));
+  append.push(path.join(homeDir, ".local", "share", "pnpm", "bin"));
+  append.push(path.join(homeDir, ".local", "share", "pnpm"));
+  append.push(path.join(homeDir, ".bun", "bin"));
+  append.push(path.join(homeDir, ".yarn", "bin"));
+
+  const managedNpmPrefix = resolveDefaultNpmInstallPrefix();
+  const managedNpmBin = normalizeTrustedPackageManagerRoot({
+    value: platform === "win32" ? managedNpmPrefix : path.join(managedNpmPrefix, "bin"),
+    cwd,
+    homeDir,
+  });
+
+  return {
+    prepend: prepend.filter((candidate) => isKnownPathDir(existingPathParts, candidate)),
+    append: [
+      ...append.filter((candidate) => isKnownPathDir(existingPathParts, candidate)),
+      ...(managedNpmBin ? [managedNpmBin] : []),
+    ],
+  };
+}
+
+export function ensureOpenClawCliOnPath() {
+  if (isTruthyEnvValue(process.env.OPENCLAW_PATH_BOOTSTRAPPED)) {
+    return;
+  }
+  process.env.OPENCLAW_PATH_BOOTSTRAPPED = "1";
+
+  const existing = process.env.PATH ?? "";
+  const existingPathParts = new Set(normalizeStringEntries(existing.split(path.delimiter)));
+  const { prepend, append } = candidateBinDirs(existingPathParts);
+  if (prepend.length === 0 && append.length === 0) {
+    return;
+  }
+
+  const merged = normalizeUniqueStringEntries([
+    ...prepend,
+    ...existing.split(path.delimiter),
+    ...append,
+  ]).join(path.delimiter);
+  if (merged) {
+    process.env.PATH = merged;
+  }
+}

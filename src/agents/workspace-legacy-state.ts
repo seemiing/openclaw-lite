@@ -1,0 +1,335 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { getFsSafeNativeConfig } from "@openclaw/fs-safe/config";
+import { formatCliCommand } from "../cli/command-format.js";
+import { resolveLegacyStateDirs, resolveStateDir } from "../config/paths.js";
+import { isMissingPathError } from "../infra/errno.js";
+import { pathMayExistSync } from "../infra/path-existence.js";
+import { StartupMaintenanceRequiredError } from "../infra/startup-maintenance-required.js";
+import { formatDoctorStateRepairFailure } from "../infra/state-repair-message.js";
+import { dedupeByKey } from "../shared/dedupe-by-key.js";
+import { resolveUserPath } from "../utils.js";
+import type {
+  LegacyWorkspaceResetPlan,
+  LegacyWorkspaceResetResult,
+} from "./workspace-filesystem.types.js";
+import { captureWorkspaceFilesystemEvidence } from "./workspace-state-guard.js";
+import {
+  resolveCanonicalWorkspacePath,
+  resolveCanonicalWorkspacePathAsync,
+  createWorkspaceStateIdentity,
+  normalizeWorkspaceIdentityPath,
+} from "./workspace-state-identity.js";
+
+export const LEGACY_WORKSPACE_STATE_CURRENT_FILENAME = "openclaw-workspace-state.json";
+export const LEGACY_WORKSPACE_ATTESTATION_DIRNAME = "workspace-attestations";
+const LEGACY_WORKSPACE_ATTESTATION_SUFFIX = ".attested";
+export const LEGACY_WORKSPACE_ATTESTATION_HEADER = "openclaw-workspace-attestation:v1";
+export const LEGACY_WORKSPACE_ATTESTATION_MAX_BYTES = 2048;
+export const WORKSPACE_DOCTOR_CLAIM_SUFFIX = ".doctor-importing";
+
+const checkedWorkspaceSourceSets = new Set<string>();
+
+type LegacyWorkspaceSourcePaths = {
+  workspacePath: string;
+  setupStatePaths: string[];
+  stateDirAttestationPaths: string[];
+  siblingAttestationPaths: string[];
+};
+
+function uniqueSiblingPaths(paths: readonly string[]): string[] {
+  return dedupeByKey(paths, (candidate) => {
+    let key = path.resolve(candidate);
+    try {
+      key = path.join(fs.realpathSync.native(path.dirname(candidate)), path.basename(candidate));
+    } catch {}
+    return key;
+  });
+}
+
+export function resolveLegacyWorkspaceSourcePaths(
+  workspaceDir: string,
+  options?: { env?: NodeJS.ProcessEnv; homedir?: () => string },
+): LegacyWorkspaceSourcePaths {
+  const sources = createLegacyWorkspaceSourcePaths(
+    workspaceDir,
+    resolveCanonicalWorkspacePath(workspaceDir),
+    options,
+  );
+  sources.siblingAttestationPaths = uniqueSiblingPaths(sources.siblingAttestationPaths);
+  return sources;
+}
+
+function createLegacyWorkspaceSourcePaths(
+  workspaceDir: string,
+  canonicalDirectoryPath: string,
+  options?: { env?: NodeJS.ProcessEnv; homedir?: () => string },
+): LegacyWorkspaceSourcePaths {
+  const workspacePath = path.resolve(resolveUserPath(workspaceDir));
+  const canonicalIdentity = createWorkspaceStateIdentity(
+    normalizeWorkspaceIdentityPath(canonicalDirectoryPath),
+  );
+  const workspaceKeys = [
+    createHash("sha256").update(workspacePath).digest("hex"),
+    canonicalIdentity.workspaceKey,
+  ];
+  const workspacePaths = [workspacePath, canonicalDirectoryPath];
+  const env = options?.env ?? process.env;
+  const stateDirs = [
+    resolveStateDir(env, options?.homedir),
+    ...resolveLegacyStateDirs(options?.homedir),
+  ];
+  return {
+    workspacePath,
+    setupStatePaths: [path.join(canonicalDirectoryPath, LEGACY_WORKSPACE_STATE_CURRENT_FILENAME)],
+    stateDirAttestationPaths: [...new Set(stateDirs)].flatMap((stateDir) =>
+      [...new Set(workspaceKeys)].map((workspaceKey) =>
+        path.join(
+          stateDir,
+          LEGACY_WORKSPACE_ATTESTATION_DIRNAME,
+          `${workspaceKey}${LEGACY_WORKSPACE_ATTESTATION_SUFFIX}`,
+        ),
+      ),
+    ),
+    siblingAttestationPaths: [...new Set(workspacePaths)].map(
+      (candidate) => `${candidate}${LEGACY_WORKSPACE_ATTESTATION_SUFFIX}`,
+    ),
+  };
+}
+
+export function legacyWorkspaceSiblingAttestationMayExist(filePath: string): boolean {
+  try {
+    const before = fs.lstatSync(filePath);
+    if (!before.isFile()) {
+      return false;
+    }
+    const noFollow = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+    let fd: number;
+    try {
+      fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
+    } catch {
+      return true;
+    }
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+        return true;
+      }
+      const expected = Buffer.from(`${LEGACY_WORKSPACE_ATTESTATION_HEADER}\n`, "utf8");
+      const bytes = Buffer.alloc(expected.length);
+      const read = fs.readSync(fd, bytes, 0, bytes.length, 0);
+      return read === expected.length && bytes.equals(expected);
+    } catch {
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function findUnmigratedWorkspaceSource(
+  sources: LegacyWorkspaceSourcePaths,
+  stateDirOnly = false,
+): string | undefined {
+  const withClaims = (paths: string[]) =>
+    paths.flatMap((filePath) => [filePath, `${filePath}${WORKSPACE_DOCTOR_CLAIM_SUFFIX}`]);
+  if (stateDirOnly) {
+    return withClaims(sources.stateDirAttestationPaths).find(pathMayExistSync);
+  }
+  return (
+    withClaims([...sources.setupStatePaths, ...sources.stateDirAttestationPaths]).find(
+      pathMayExistSync,
+    ) ?? withClaims(sources.siblingAttestationPaths).find(legacyWorkspaceSiblingAttestationMayExist)
+  );
+}
+
+function workspaceMigrationError(
+  blockedPaths: string[],
+  env?: NodeJS.ProcessEnv,
+  operation?: "doctor",
+  blockedByStepId?: string,
+): Error {
+  return new StartupMaintenanceRequiredError(
+    "legacy-workspace",
+    operation === "doctor"
+      ? blockedByStepId
+        ? `Legacy workspace setup at ${blockedPaths.join(", ")} was not imported because migration step "${blockedByStepId}" refused; resolve that refusal, then rerun ${formatCliCommand("openclaw doctor --fix", env)}.`
+        : formatDoctorStateRepairFailure(
+            `Legacy workspace setup state requires migration at ${blockedPaths.join(", ")}`,
+            "Stop the Gateway, then restore the retained setup file or claim from a verified backup.",
+          )
+      : `Run ${formatCliCommand("openclaw doctor --fix", env)}. Legacy workspace setup state requires migration for ${blockedPaths.join(", ")}.`,
+  );
+}
+
+export function assertWorkspaceStateMigrationReady(params: {
+  workspaceDirs: readonly string[];
+  sandboxWritableDirs?: ReadonlySet<string>;
+  env?: NodeJS.ProcessEnv;
+  homedir?: () => string;
+  operation?: "doctor";
+  blockedByStepId?: string;
+}): void {
+  const blocked = params.workspaceDirs.flatMap((workspaceDir) => {
+    const sourcePath = findUnmigratedWorkspaceSource(
+      resolveLegacyWorkspaceSourcePaths(workspaceDir, params),
+      params.sandboxWritableDirs?.has(workspaceDir),
+    );
+    return sourcePath ? [params.operation === "doctor" ? sourcePath : workspaceDir] : [];
+  });
+  if (blocked.length > 0) {
+    throw workspaceMigrationError(blocked, params.env, params.operation, params.blockedByStepId);
+  }
+}
+
+export async function assertNoUnmigratedWorkspaceState(params: {
+  workspaceDir: string;
+  canonicalPath?: string;
+}): Promise<void> {
+  const canonical =
+    params.canonicalPath ?? (await resolveCanonicalWorkspacePathAsync(params.workspaceDir));
+  const sources = createLegacyWorkspaceSourcePaths(params.workspaceDir, canonical);
+  const sourceSetKey = JSON.stringify(sources);
+  if (checkedWorkspaceSourceSets.has(sourceSetKey)) {
+    return;
+  }
+  for (const source of [...sources.setupStatePaths, ...sources.stateDirAttestationPaths]) {
+    for (const candidate of [source, `${source}${WORKSPACE_DOCTOR_CLAIM_SUFFIX}`]) {
+      const exists = await fs.promises.lstat(candidate).then(
+        () => true,
+        (error: unknown) => !isMissingPathError(error),
+      );
+      if (exists) {
+        throw workspaceMigrationError([normalizeWorkspaceIdentityPath(canonical)]);
+      }
+    }
+  }
+  for (const source of sources.siblingAttestationPaths) {
+    for (const candidate of [source, `${source}${WORKSPACE_DOCTOR_CLAIM_SUFFIX}`]) {
+      if (await legacyWorkspaceSiblingAttestationMayExistAsync(candidate)) {
+        throw workspaceMigrationError([normalizeWorkspaceIdentityPath(canonical)]);
+      }
+    }
+  }
+  checkedWorkspaceSourceSets.add(sourceSetKey);
+}
+
+async function legacyWorkspaceSiblingAttestationMayExistAsync(filePath: string): Promise<boolean> {
+  try {
+    const before = await fs.promises.lstat(filePath);
+    if (!before.isFile()) {
+      return false;
+    }
+    const noFollow = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+    const file = await fs.promises
+      .open(filePath, fs.constants.O_RDONLY | noFollow)
+      .catch(() => undefined);
+    if (!file) {
+      return true;
+    }
+    try {
+      const opened = await file.stat();
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+        return true;
+      }
+      const expected = Buffer.from(`${LEGACY_WORKSPACE_ATTESTATION_HEADER}\n`, "utf8");
+      const bytes = Buffer.alloc(expected.length);
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+      return bytesRead === expected.length && bytes.equals(expected);
+    } catch {
+      return true;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function resetLegacyWorkspaceStateCheckForTest(): void {
+  checkedWorkspaceSourceSets.clear();
+}
+
+if (process.env.VITEST || process.env.NODE_ENV === "test") {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("openclaw.workspaceLegacyStateTestApi")] =
+    { resetLegacyWorkspaceStateCheckForTest };
+}
+
+export async function prepareLegacyWorkspaceStateReset(
+  workspaceDir: string,
+): Promise<LegacyWorkspaceResetPlan> {
+  const sources = createLegacyWorkspaceSourcePaths(
+    workspaceDir,
+    await resolveCanonicalWorkspacePathAsync(workspaceDir),
+  );
+  const siblingKeys = await Promise.all(
+    sources.siblingAttestationPaths.map(async (candidate) => {
+      const parent = await fs.promises
+        .realpath(path.dirname(candidate))
+        .catch(() => path.dirname(candidate));
+      return [candidate, path.join(parent, path.basename(candidate))] as const;
+    }),
+  );
+  sources.siblingAttestationPaths = dedupeByKey(siblingKeys, ([, key]) => key).map(
+    ([candidate]) => candidate,
+  );
+  const groups = [
+    [sources.setupStatePaths, "workspace"],
+    [sources.stateDirAttestationPaths, "state-dir"],
+    [sources.siblingAttestationPaths, "sibling"],
+  ] as const;
+  const candidates = groups
+    .flatMap(([paths, kind]) =>
+      paths.map((sourcePath) => ({
+        rootDir:
+          kind === "state-dir" ? path.dirname(path.dirname(sourcePath)) : path.dirname(sourcePath),
+        sourcePath,
+        requireAttestationHeader: kind === "sibling",
+      })),
+    )
+    .flatMap((candidate) => [
+      candidate,
+      {
+        ...candidate,
+        sourcePath: `${candidate.sourcePath}${WORKSPACE_DOCTOR_CLAIM_SUFFIX}`,
+        requireAttestationHeader: candidate.requireAttestationHeader,
+      },
+    ]);
+  const roots = new Map(
+    await Promise.all(
+      [...new Set(candidates.map(({ rootDir }) => rootDir))].map(
+        async (rootDir) =>
+          [
+            rootDir,
+            await captureWorkspaceFilesystemEvidence(rootDir).catch((error: unknown) => ({
+              workspaceDir: rootDir,
+              error: String(error),
+            })),
+          ] as const,
+      ),
+    ),
+  );
+  return {
+    candidates: candidates.map(({ rootDir, sourcePath, requireAttestationHeader }) => ({
+      sourcePath,
+      requireAttestationHeader,
+      root: roots.get(rootDir)!,
+    })),
+  };
+}
+
+export async function removeLegacyWorkspaceStateForReset(
+  plan: LegacyWorkspaceResetPlan,
+  options?: { dryRun?: boolean; assertCurrent?: () => void },
+): Promise<LegacyWorkspaceResetResult> {
+  const nativeMode = getFsSafeNativeConfig().mode;
+  const { runWorkspaceFilesystemOperation } = await import("./workspace-filesystem.js");
+  return runWorkspaceFilesystemOperation(
+    { kind: "legacy-reset", plan, dryRun: options?.dryRun },
+    { assertHost: options?.assertCurrent },
+    nativeMode,
+  );
+}
